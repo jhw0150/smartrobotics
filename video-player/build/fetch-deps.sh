@@ -33,15 +33,21 @@ cp -r config/portable_config dist/app/
 test -f dist/app/portable_config/scripts/uosc/main.lua
 
 # 음성 인식: CPU용 x64 빌드. 모델(약 150MB)은 처음 쓸 때 플레이어가 내려받는다.
-w_assets=$(gh release view --repo "$WHISPER_REPO" --json assets,tagName --jq '.tagName, .assets[].name')
-w_tag=$(echo "$w_assets" | head -1)
-if ! echo "$w_assets" | grep -qx 'whisper-bin-x64.zip'; then
-  echo "whisper.cpp 빌드를 찾지 못했습니다. 릴리스 파일 목록:" >&2
-  echo "$w_assets" >&2
+# 최신 릴리스에 Windows 빌드가 아직 안 올라와 있을 수 있으므로, 빌드가 있는 가장 최근 릴리스를 고른다.
+w_tag=
+for tag in $(gh release list --repo "$WHISPER_REPO" --limit 15 --exclude-drafts --exclude-pre-releases --json tagName --jq '.[].tagName'); do
+  if gh release view "$tag" --repo "$WHISPER_REPO" --json assets --jq '.assets[].name' | grep -qx 'whisper-bin-x64.zip'; then
+    w_tag=$tag
+    break
+  fi
+  echo "whisper.cpp $tag: Windows 빌드 없음, 이전 릴리스 확인"
+done
+if [ -z "$w_tag" ]; then
+  echo "whisper.cpp Windows 빌드(whisper-bin-x64.zip)를 최근 릴리스에서 찾지 못했습니다." >&2
   exit 1
 fi
 echo "whisper.cpp: $w_tag"
-gh release download --repo "$WHISPER_REPO" --pattern 'whisper-bin-x64.zip' --dir dist/dl
+gh release download "$w_tag" --repo "$WHISPER_REPO" --pattern 'whisper-bin-x64.zip' --dir dist/dl
 7z x -y -bso0 -odist/whisper dist/dl/whisper-bin-x64.zip
 cli=$(find dist/whisper -iname 'whisper-cli.exe' | head -1)
 test -n "$cli"
