@@ -149,10 +149,11 @@ EOF
 draw() {
   timeout -k 5 60 "$MPV" --config-dir="$KDIR/conf" --vo=gpu-next --gpu-api=d3d11 --d3d11-warp=yes --ao=null --hwdec=no \
     --loop-file=inf --sub-auto=no --save-position-on-quit=no --script="$OUT/enhance-drive.lua" --script-opts=enhance_drive="$1" \
-    --msg-level=all=warn,enhance_drive=info "$OUT/h264_aac.mp4" < /dev/null > "$OUT/enhance-$1.play" 2>&1
+    --msg-level=all=warn,enhance_drive=info,enhance=v "$OUT/h264_aac.mp4" < /dev/null > "$OUT/enhance-$1.play" 2>&1
 }
 draw first; draw second
 cat "$OUT/enhance-first.play" "$OUT/enhance-second.play" | cut -c1-300
+ls -la "$KDIR/conf" | grep -i json
 echo "저장된 값: $(cat "$KDIR/conf/enhance.json" 2>/dev/null)"
 if ! grep -q 'vo=gpu-next' "$OUT/enhance-first.play"; then
   echo "FAIL 영상 보정: 화면을 그리지 못함"; fail=1

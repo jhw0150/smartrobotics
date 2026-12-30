@@ -92,31 +92,55 @@ local function preset_values(p)
 end
 
 -- ---------- 저장 ----------
--- Lua의 파일 함수는 Windows에서 한글 사용자 폴더를 열지 못하므로 cmd를 거친다.
 local function save_path()
     local p = utils.join_path(mp.command_native({ 'expand-path', '~~home/' }), 'enhance.json')
     return is_windows and p:gsub('/', '\\') or p
 end
 
+-- 구형 Windows에서는 Lua가 한글 폴더의 파일을 열지 못할 수 있어, 그때만 cmd를 거친다.
+local function run_cmd(stdin, ...)
+    local res = mp.command_native({ name = 'subprocess', args = { 'cmd', '/d', '/c', ... }, playback_only = false,
+        capture_stdout = true, capture_stderr = true, stdin_data = stdin })
+    return res and res.status == 0 and res.stdout or nil
+end
+
 local function save()
-    local args = is_windows and { 'cmd', '/d', '/c', 'more', '>', save_path() }
-        or { 'sh', '-c', 'cat > "$0"', save_path() }
-    mp.command_native_async({ name = 'subprocess', args = args, playback_only = false, capture_stderr = true,
-        stdin_data = utils.format_json(cur) .. '\n' }, function(ok, res)
-        if not ok or res.status ~= 0 then msg.warn('보정 값을 저장하지 못했습니다: ' .. tostring(res and res.stderr)) end
-    end)
+    local path, text = save_path(), (utils.format_json(cur)) .. '\n'
+    local f, err = io.open(path, 'w')
+    if f then
+        f:write(text)
+        f:close()
+        return msg.verbose('보정 값을 저장했습니다')
+    end
+    if is_windows and run_cmd(text, 'findstr', '^^', '>', path) then
+        return msg.verbose('보정 값을 저장했습니다 (cmd)')
+    end
+    msg.warn('보정 값을 저장하지 못했습니다: ' .. tostring(err))
+end
+
+local function load_saved()
+    local path = save_path()
+    if not utils.file_info(path) then return end
+    local f = io.open(path, 'r')
+    local text = f and f:read('*a')
+    if f then f:close() end
+    if not text and is_windows then text = run_cmd('', 'type', path) end
+    local data = text and utils.parse_json(text)
+    if type(data) ~= 'table' then return msg.warn('저장된 보정 값을 읽지 못했습니다') end
+    local limit = { sharpen = 2, denoise = 2, deband = 1, upscale = 1, deinterlace = 1, smooth = 1 }
+    for k in pairs(cur) do
+        local x = tonumber(data[k])
+        if x and x == math.floor(x) then
+            cur[k] = math.max(limit[k] and 0 or -100, math.min(limit[k] or 100, x))
+        end
+    end
+    msg.verbose('저장된 보정 값을 불러왔습니다')
 end
 
 local save_timer = mp.add_timeout(1, save)
 save_timer:kill()
 mp.register_event('shutdown', function()
-    if save_timer:is_enabled() then
-        save_timer:kill()
-        local args = is_windows and { 'cmd', '/d', '/c', 'more', '>', save_path() }
-            or { 'sh', '-c', 'cat > "$0"', save_path() }
-        mp.command_native({ name = 'subprocess', args = args, playback_only = false,
-            stdin_data = utils.format_json(cur) .. '\n' })
-    end
+    if save_timer:is_enabled() then save() end
 end)
 
 -- ---------- 메뉴와 버튼 ----------
@@ -198,23 +222,6 @@ mp.add_key_binding(nil, 'compare', function()
     mp.osd_message(comparing and '원본 화면' or '보정 화면', 1.5)
 end)
 
--- ---------- 지난번 값 불러오기 ----------
-if utils.file_info(save_path()) then
-    local args = is_windows and { 'cmd', '/d', '/c', 'type', save_path() } or { 'cat', save_path() }
-    mp.command_native_async({ name = 'subprocess', args = args, playback_only = false, capture_stdout = true },
-        function(ok, res)
-            local data = ok and res.status == 0 and utils.parse_json(res.stdout or '') or nil
-            if type(data) ~= 'table' or touched then return end
-            local limit = { sharpen = 2, denoise = 2, deband = 1, upscale = 1, deinterlace = 1, smooth = 1 }
-            for k in pairs(cur) do
-                local x = tonumber(data[k])
-                if x and x == math.floor(x) then
-                    cur[k] = math.max(limit[k] and 0 or -100, math.min(limit[k] or 100, x))
-                end
-            end
-            msg.verbose('저장된 보정 값을 불러왔습니다')
-            if is_on() then apply() end
-            send_button()
-        end)
-end
+load_saved()
+if is_on() then apply() end
 send_button()
