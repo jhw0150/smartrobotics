@@ -168,14 +168,49 @@ local function cpu_threads()
     return math.max(1, math.min(8, math.floor(n / 2)))
 end
 
+-- cmd의 move/del은 경로의 '/'를 옵션으로 읽으므로 '\\'로 바꿔 넘긴다.
+local function win_path(p) return (p:gsub('/', '\\')) end
+
 local function move_file(src, dst, cb)
-    local args = is_windows and { 'cmd', '/d', '/c', 'move', '/y', src, dst } or { 'mv', '-f', src, dst }
-    run(args, nil, function(res) cb(res.status == 0) end)
+    local args = is_windows and { 'cmd', '/d', '/c', 'move', '/y', win_path(src), win_path(dst) }
+        or { 'mv', '-f', src, dst }
+    run(args, nil, function(res) cb(res.status == 0, trim((res.stderr or '') .. (res.stdout or ''))) end)
 end
 
-local function ensure_model(cb)
+-- 창을 여러 개 띄워도 서로 덮어쓰지 않도록 임시 파일 이름에 프로세스 번호를 넣는다.
+local wav_used = {}
+local function wav_path(gen)
+    local p = utils.join_path(expand('~~home/'), ('translate-%d-%d.wav'):format(utils.getpid(), gen))
+    wav_used[p] = true
+    return p
+end
+
+local function remove_file(p)
+    wav_used[p] = nil
+    mp.command_native({ name = 'subprocess', playback_only = false, detach = true,
+        args = is_windows and { 'cmd', '/d', '/c', 'del', '/q', win_path(p) } or { 'rm', '-f', p } })
+end
+
+mp.register_event('shutdown', function()
+    for p in pairs(wav_used) do remove_file(p) end
+end)
+
+-- 내려받기는 한 번만 돌리고, 그사이 들어온 요청은 끝날 때까지 기다리게 한다.
+local model_waiters = nil
+
+local function ensure_model(done)
     local model = utils.join_path(expand(o.models_dir), 'ggml-' .. o.model .. '.bin')
-    if utils.file_info(model) then return cb(model) end
+    if utils.file_info(model) then return done(model) end
+    if model_waiters then
+        model_waiters[#model_waiters + 1] = done
+        return
+    end
+    model_waiters = { done }
+    local function cb(...)
+        local waiters = model_waiters
+        model_waiters = nil
+        for _, w in ipairs(waiters) do w(...) end
+    end
     mp.osd_message('음성 인식 모델을 내려받는 중입니다 (처음 한 번만, 약 150MB)...', 30)
     msg.info('모델 내려받기: ' .. o.model_url:format(o.model))
     local part = model .. '.part'
@@ -184,8 +219,8 @@ local function ensure_model(cb)
         if res.status ~= 0 or not info or info.size < 1000000 then
             return cb(nil, '음성 인식 모델을 내려받지 못했습니다', trim(res.stderr or ''))
         end
-        move_file(part, model, function(ok)
-            if not ok then return cb(nil, '음성 인식 모델을 저장하지 못했습니다') end
+        move_file(part, model, function(ok, why)
+            if not ok then return cb(nil, '음성 인식 모델을 저장하지 못했습니다', why) end
             mp.osd_message('음성 인식 모델 준비 완료', 2)
             cb(model)
         end)
@@ -212,6 +247,7 @@ local function process_chunk(i)
     local aid = mp.get_property('current-tracks/audio/id')
     if not path or not aid then return end
     sp.busy = true
+    sp.aid = aid
     local gen = state.gen
     local start = i * o.chunk
     local function finish()
@@ -224,19 +260,22 @@ local function process_chunk(i)
         if gen ~= state.gen then return end
         if not model then
             sp.busy, sp.failed = false, true
-            return report_error(err, detail)
+            report_error(err, detail)
+            if o.quit_when_idle then mp.commandv('quit', '3') end
+            return
         end
-        local wav = utils.join_path(expand('~~home/'), 'translate-chunk.wav')
+        local wav = wav_path(gen)
         run({ expand(o.player), '--no-config', '--really-quiet', '--start=' .. start, '--length=' .. o.chunk,
             '--vid=no', '--sid=no', '--aid=' .. aid, '--o=' .. wav, '--of=wav', '--oac=pcm_s16le',
             '--audio-channels=mono', '--audio-samplerate=16000', '--', path }, nil, function(ex)
-            if gen ~= state.gen then return end
+            if gen ~= state.gen then return remove_file(wav) end
             if ex.status ~= 0 then
                 report_error('소리를 꺼내지 못했습니다', trim(ex.stderr or ''))
                 return finish()
             end
             run({ expand(o.whisper), '-m', model, '-f', wav, '-l', o.source_lang, '-t', tostring(cpu_threads()), '-np' },
                 nil, function(wr)
+                remove_file(wav)
                 if gen ~= state.gen then return end
                 if wr.status ~= 0 then
                     report_error('음성 인식에 실패했습니다', trim(wr.stderr or ''):sub(-300))
@@ -349,6 +388,7 @@ local MODE_NAMES = { subs = '자막 번역', speech = '음성 인식 번역' }
 
 local function set_active(on, quiet)
     active = on
+    sp.failed = false -- 다시 켜면 실패했던 내려받기도 다시 시도한다
     apply_mode()
     if quiet then return end
     if not on then
@@ -365,10 +405,11 @@ mp.add_key_binding(nil, 'toggle', function() set_active(not active) end)
 mp.observe_property('sub-text', 'string', on_sub_text)
 mp.observe_property('current-tracks/sub/id', 'native', function() if active then apply_mode() end end)
 mp.observe_property('current-tracks/audio/id', 'native', function()
-    if active and state.mode == 'speech' then
+    local aid = mp.get_property('current-tracks/audio/id')
+    if state.mode == 'speech' and aid and sp.aid and aid ~= sp.aid then
         -- 음성 트랙을 바꾸면 처음부터 다시 인식한다.
         state.gen = state.gen + 1
-        sp.cues, sp.done, sp.busy = {}, {}, false
+        sp = { cues = {}, done = {}, busy = false, failed = false }
     end
     if active then apply_mode() end
 end)

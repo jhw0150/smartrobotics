@@ -41,21 +41,29 @@ cases=(
   "mpeg2_mp2.mpg|mpeg2video|mp2"
   "av1_flac.mkv|libsvtav1|flac"
 )
-for c in "${cases[@]}"; do
-  IFS='|' read -r name vc ac <<< "$c"
+# 서로 독립적이므로 동시에 돌리고, 결과는 순서대로 모아서 보여 준다.
+play_case() {
+  local name vc ac f code
+  IFS='|' read -r name vc ac <<< "$1"
   f="$OUT/$name"
   echo "-- $name"
   if ! run 90 --no-config "$SRC" --o="$f" --ovc="$vc" --oac="$ac" --msg-level=all=error > "$OUT/$name.enc" 2>&1 || [ ! -s "$f" ]; then
     echo "SKIP $name (시험 영상을 만들지 못함)"; sed 's/^/    /' "$OUT/$name.enc" | head -5
-    continue
+    return 0
   fi
   run 60 --config-dir="$CONF" "${HEADLESS[@]}" --msg-level=all=warn "$f" > "$OUT/$name.play" 2>&1
   code=$?
   if [ $code -ne 0 ] || grep -Ei 'error|failed|could not' "$OUT/$name.play" > /dev/null; then
-    echo "FAIL $name (종료 코드 $code)"; sed 's/^/    /' "$OUT/$name.play" | head -10; fail=1
+    echo "FAIL $name (종료 코드 $code)"; sed 's/^/    /' "$OUT/$name.play" | head -10
   else
     echo "OK   $name"
   fi
+}
+for i in "${!cases[@]}"; do play_case "${cases[$i]}" > "$OUT/case-$i.res" 2>&1 & done
+wait
+for i in "${!cases[@]}"; do
+  cat "$OUT/case-$i.res"
+  if ! grep -Eq '^(OK|SKIP)' "$OUT/case-$i.res"; then fail=1; fi
 done
 
 echo "== 3. CP949 한글 자막"
@@ -75,7 +83,7 @@ judge_translation() {
   elif grep -q '번역: ' "$log"; then
     echo "OK   $what"; grep '번역: ' "$log" | head -3 | sed 's/^/    /'
   elif grep -Eq '거절했습니다|연결하지 못했습니다' "$log"; then
-    echo "WARN $what: 번역 서버가 이 러너의 요청을 받지 않음 (가정용 회선에서는 동작)"
+    echo "WARN $what: 번역 서버가 이 러너의 요청을 받지 않아 확인하지 못함"
     grep -E '거절|연결하지' "$log" | head -2 | sed 's/^/    /'
   else
     echo "FAIL $what: 번역이 실행되지 않음"; sed 's/^/    /' "$log" | head -20; fail=1
@@ -97,7 +105,7 @@ if command -v powershell > /dev/null; then
 fi
 if [ -s "$OUT/speech.wav" ]; then
   # 멈춘 상태로 열어 두고, 끝까지 인식하면 스스로 닫히게 한다. 처음에는 모델(약 150MB)을 내려받는다.
-  run 600 --config-dir="$CONF" "${HEADLESS[@]}" --pause --sub-auto=no \
+  run 180 --config-dir="$CONF" "${HEADLESS[@]}" --pause --sub-auto=no \
     --script-opts-append=translate-autostart=yes --script-opts-append=translate-quit_when_idle=yes \
     --msg-level=all=warn,translate=info "$OUT/speech.wav" > "$OUT/trans-speech.play" 2>&1
   code=$?
@@ -106,6 +114,8 @@ if [ -s "$OUT/speech.wav" ]; then
     echo "FAIL 음성 인식: 종료 코드 $code"; tail -20 "$OUT/trans-speech.play" | sed 's/^/    /'; fail=1
   elif ! grep -q '인식: ' "$OUT/trans-speech.play"; then
     echo "FAIL 음성 인식: 인식된 문장이 없음"; fail=1
+  elif [ "$(grep -c '모델 내려받기' "$OUT/trans-speech.play")" -gt 1 ]; then
+    echo "FAIL 음성 인식: 모델을 두 번 내려받음"; fail=1
   elif ! grep -iq 'weather' "$OUT/trans-speech.play"; then
     echo "FAIL 음성 인식: 내용이 맞지 않음 ('weather'가 없음)"; fail=1
   else
