@@ -20,6 +20,7 @@ Check (Test-Path "$dir\portable_config\scripts\uosc\main.lua") "화면 조작부
 Check (Test-Path "$dir\Uninstall.exe") "제거 프로그램 설치됨"
 Check (Test-Path "$dir\whisper\whisper-cli.exe") "음성 인식 프로그램 설치됨"
 Check (Test-Path "$dir\portable_config\scripts\translate.lua") "실시간 번역 스크립트 설치됨"
+Check ((Test-Path "$dir\portable_config\scripts\enhance.lua") -and (Test-Path "$dir\portable_config\shaders\sharpen-1.glsl")) "영상 보정 설치됨"
 Check (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\동영상 플레이어.lnk") "시작 메뉴 바로가기"
 $cmd = RegValue 'Software\Classes\SmartRobotics.VideoPlayer\shell\open\command' '(default)'
 Check ($cmd -eq "`"$exe`" `"%1`"") "여는 명령 등록: $cmd"

@@ -386,10 +386,22 @@ end
 
 local MODE_NAMES = { subs = '자막 번역', speech = '음성 인식 번역' }
 
+local function send_button()
+    -- format_json은 값을 두 개 돌려주므로 괄호로 첫 번째만 쓴다.
+    local json = (utils.format_json({
+        icon = 'translate', tooltip = '실시간 번역 (T)', active = active,
+        command = 'script-binding ' .. mp.get_script_name() .. '/toggle',
+    }))
+    mp.command_native_async({ 'script-message-to', 'uosc', 'set-button', 'translate', json }, function() end)
+end
+mp.register_script_message('uosc-version', send_button)
+send_button()
+
 local function set_active(on, quiet)
     active = on
     sp.failed = false -- 다시 켜면 실패했던 내려받기도 다시 시도한다
     apply_mode()
+    send_button()
     if quiet then return end
     if not on then
         mp.osd_message('실시간 번역: 끔', 2)
@@ -425,4 +437,5 @@ mp.register_event('file-loaded', function()
     apply_mode()
     active = was
     apply_mode()
+    send_button()
 end)

@@ -129,4 +129,41 @@ else
   echo "SKIP 음성 인식 (음성 합성을 쓸 수 없음)"; cat "$OUT/tts.out" 2>/dev/null | head -5
 fi
 
+echo "== 6. 영상 보정"
+# 한글과 빈칸이 있는 폴더에서, 실제 그리기(D3D11 소프트웨어 렌더러)로 필터가 컴파일되는지와
+# 고른 값이 다음 실행에 유지되는지 확인한다.
+KDIR="$OUT/한글 사용자"
+mkdir -p "$KDIR"
+cp -r config/portable_config "$KDIR/conf"
+cat > "$OUT/enhance-drive.lua" <<'EOF'
+local function report(tag)
+    mp.msg.info(('%s shaders=%s deband=%s scale=%s gamma=%s vo=%s'):format(tag, mp.get_property('glsl-shaders') or '',
+        mp.get_property('deband'), mp.get_property('scale'), mp.get_property('gamma'), tostring(mp.get_property('current-vo'))))
+end
+local first = mp.get_opt('enhance_drive') == 'first'
+mp.add_timeout(2, function()
+    if first then mp.command('script-message-to enhance preset lowq') end
+end)
+mp.add_timeout(5, function() report(first and '적용' or '복원'); mp.command('quit') end)
+EOF
+draw() {
+  timeout -k 5 60 "$MPV" --config-dir="$KDIR/conf" --vo=gpu-next --gpu-api=d3d11 --d3d11-warp=yes --ao=null --hwdec=no \
+    --loop-file=inf --sub-auto=no --save-position-on-quit=no --script="$OUT/enhance-drive.lua" --script-opts=enhance_drive="$1" \
+    --msg-level=all=warn,enhance_drive=info "$OUT/h264_aac.mp4" < /dev/null > "$OUT/enhance-$1.play" 2>&1
+}
+draw first; draw second
+cat "$OUT/enhance-first.play" "$OUT/enhance-second.play" | cut -c1-300
+echo "저장된 값: $(cat "$KDIR/conf/enhance.json" 2>/dev/null)"
+if ! grep -q 'vo=gpu-next' "$OUT/enhance-first.play"; then
+  echo "FAIL 영상 보정: 화면을 그리지 못함"; fail=1
+elif grep -Eiq 'stack traceback|shader|compil|error' <(grep -v 'shaders=' "$OUT/enhance-first.play" "$OUT/enhance-second.play"); then
+  echo "FAIL 영상 보정: 필터 또는 스크립트 오류"; fail=1
+elif ! grep -q '적용 .*denoise-2.*sharpen-2.*deband=yes' "$OUT/enhance-first.play"; then
+  echo "FAIL 영상 보정: 적용되지 않음"; fail=1
+elif ! grep -q '복원 .*denoise-2.*sharpen-2.*deband=yes' "$OUT/enhance-second.play"; then
+  echo "FAIL 영상 보정: 다음 실행에 유지되지 않음"; fail=1
+else
+  echo "OK   영상 보정 적용, 저장, 복원 (한글 폴더)"
+fi
+
 exit $fail
