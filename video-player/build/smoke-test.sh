@@ -8,7 +8,10 @@ cd "$(dirname "$0")/.."
 MPV=dist/mpv/mpv.com          # 콘솔 출력이 되는 실행 파일 (엔진은 dist/app 것과 같다)
 # 멈춘 경우에도 시험이 끝나도록 실행마다 제한 시간을 둔다 (종료 코드 124 = 시간 초과).
 run() { timeout -k 5 "$1" "$MPV" "${@:2}" < /dev/null; }
-CONF=dist/app/portable_config
+# 시험 중 생기는 파일(음성 인식 모델, 이어보기 기록 등)이 설치 파일에 섞이지 않도록 복사본으로 시험한다.
+rm -rf dist/test-app
+cp -r dist/app dist/test-app
+CONF=dist/test-app/portable_config
 OUT=dist/smoke
 mkdir -p "$OUT"
 fail=0
