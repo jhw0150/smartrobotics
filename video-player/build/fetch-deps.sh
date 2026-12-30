@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# 재생 엔진(mpv)과 화면 조작부(uosc)를 내려받아 dist/app 에 설치할 폴더를 만든다.
+# 재생 엔진(mpv), 화면 조작부(uosc), 음성 인식(whisper.cpp)을 내려받아 dist/app 에 설치할 폴더를 만든다.
 # 필요한 도구: gh(GH_TOKEN 설정), 7z. GitHub Actions의 Windows 러너에서 실행한다.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 MPV_REPO=shinchiro/mpv-winbuild-cmake
 UOSC_REPO=tomasklaen/uosc
+WHISPER_REPO=ggml-org/whisper.cpp
 
 rm -rf dist
 mkdir -p dist/dl dist/app
@@ -31,5 +32,23 @@ cp -r config/portable_config dist/app/
 7z x -y -bso0 -odist/app/portable_config dist/dl/uosc.zip
 test -f dist/app/portable_config/scripts/uosc/main.lua
 
-echo "$mpv_asset" > dist/app/portable_config/engine-version.txt
+# 음성 인식: CPU용 x64 빌드. 모델(약 150MB)은 처음 쓸 때 플레이어가 내려받는다.
+w_assets=$(gh release view --repo "$WHISPER_REPO" --json assets,tagName --jq '.tagName, .assets[].name')
+w_tag=$(echo "$w_assets" | head -1)
+if ! echo "$w_assets" | grep -qx 'whisper-bin-x64.zip'; then
+  echo "whisper.cpp 빌드를 찾지 못했습니다. 릴리스 파일 목록:" >&2
+  echo "$w_assets" >&2
+  exit 1
+fi
+echo "whisper.cpp: $w_tag"
+gh release download --repo "$WHISPER_REPO" --pattern 'whisper-bin-x64.zip' --dir dist/dl
+7z x -y -bso0 -odist/whisper dist/dl/whisper-bin-x64.zip
+cli=$(find dist/whisper -iname 'whisper-cli.exe' | head -1)
+test -n "$cli"
+mkdir -p dist/app/whisper
+cp "$cli" dist/app/whisper/
+cp "$(dirname "$cli")"/*.dll dist/app/whisper/
+ls -la dist/app/whisper
+
+printf '%s\nwhisper.cpp %s\n' "$mpv_asset" "$w_tag" > dist/app/portable_config/engine-version.txt
 ls -la dist/app dist/app/portable_config

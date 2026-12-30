@@ -18,6 +18,8 @@ Check ($p.ExitCode -eq 0) "설치 프로그램 종료 코드 0"
 Check (Test-Path $exe) "실행 파일 설치됨"
 Check (Test-Path "$dir\portable_config\scripts\uosc\main.lua") "화면 조작부 설치됨"
 Check (Test-Path "$dir\Uninstall.exe") "제거 프로그램 설치됨"
+Check (Test-Path "$dir\whisper\whisper-cli.exe") "음성 인식 프로그램 설치됨"
+Check (Test-Path "$dir\portable_config\scripts\translate.lua") "실시간 번역 스크립트 설치됨"
 Check (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\동영상 플레이어.lnk") "시작 메뉴 바로가기"
 $cmd = RegValue 'Software\Classes\SmartRobotics.VideoPlayer\shell\open\command' '(default)'
 Check ($cmd -eq "`"$exe`" `"%1`"") "여는 명령 등록: $cmd"
@@ -37,6 +39,7 @@ Write-Host "== 제거"
 $p = Start-Process -FilePath "$dir\Uninstall.exe" -ArgumentList '/S', "_?=$dir" -Wait -PassThru
 Check ($p.ExitCode -eq 0) "제거 프로그램 종료 코드 0"
 Check (-not (Test-Path $exe)) "실행 파일 삭제됨"
+Check (-not (Test-Path "$dir\whisper")) "음성 인식 프로그램 삭제됨"
 Check ($null -eq (RegValue 'Software\Classes\SmartRobotics.VideoPlayer\shell\open\command' '(default)')) "여는 명령 삭제됨"
 Check ((RegValue 'Software\Classes\.mkv' '(default)') -ne 'SmartRobotics.VideoPlayer') ".mkv 파일 연결 해제됨"
 

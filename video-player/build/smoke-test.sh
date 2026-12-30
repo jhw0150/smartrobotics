@@ -67,4 +67,53 @@ if [ $code -ne 0 ] || grep -Ei 'error|failed|invalid' "$OUT/sub.play" > /dev/nul
 elif ! grep -Eq 'Subs.*external' "$OUT/sub.play"; then echo "FAIL 자막 파일이 로드되지 않음"; fail=1
 else echo "OK   자막 파일 자동 로드"; fi
 
+# 번역 결과 판정: Lua 오류는 실패, 번역 서버 거절(데이터센터 IP 차단 등)은 경고로만 본다.
+judge_translation() {
+  local log=$1 what=$2
+  if grep -Eq 'stack traceback|Lua error|\[translate\].*attempt to' "$log"; then
+    echo "FAIL $what: 스크립트 오류"; sed 's/^/    /' "$log" | head -20; fail=1
+  elif grep -q '번역: ' "$log"; then
+    echo "OK   $what"; grep '번역: ' "$log" | head -3 | sed 's/^/    /'
+  elif grep -Eq '거절했습니다|연결하지 못했습니다' "$log"; then
+    echo "WARN $what: 번역 서버가 이 러너의 요청을 받지 않음 (가정용 회선에서는 동작)"
+    grep -E '거절|연결하지' "$log" | head -2 | sed 's/^/    /'
+  else
+    echo "FAIL $what: 번역이 실행되지 않음"; sed 's/^/    /' "$log" | head -20; fail=1
+  fi
+}
+
+echo "== 4. 자막 실시간 번역"
+"$MPV" --no-config "av://lavfi:testsrc=duration=6:size=320x240:rate=30[out0];sine=duration=6[out1]" \
+  --o="$OUT/trans.mp4" --ovc=libx264 --oac=aac --msg-level=all=error > /dev/null 2>&1
+printf '1\n00:00:00,300 --> 00:00:02,500\nGood morning, how are you today?\n\n2\n00:00:03,000 --> 00:00:05,500\nThe weather is very nice.\n' > "$OUT/trans.srt"
+run 60 --config-dir="$CONF" "${HEADLESS[@]}" --script-opts-append=translate-autostart=yes \
+  --msg-level=all=warn,translate=info "$OUT/trans.mp4" > "$OUT/trans-subs.play" 2>&1
+judge_translation "$OUT/trans-subs.play" "자막 번역"
+
+echo "== 5. 음성 인식 + 번역"
+if command -v powershell > /dev/null; then
+  # Windows 내장 음성 합성으로 영어 음성을 만든다.
+  powershell -NoProfile -Command "Add-Type -AssemblyName System.Speech; \$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \$s.Rate = -1; \$s.SetOutputToWaveFile('$OUT/speech.wav'); \$s.Speak('Good morning everyone. Today the weather is very nice, so we will go to the park.'); \$s.Dispose()" > "$OUT/tts.out" 2>&1
+fi
+if [ -s "$OUT/speech.wav" ]; then
+  # 멈춘 상태로 열어 두고, 끝까지 인식하면 스스로 닫히게 한다. 처음에는 모델(약 150MB)을 내려받는다.
+  run 600 --config-dir="$CONF" "${HEADLESS[@]}" --pause --sub-auto=no \
+    --script-opts-append=translate-autostart=yes --script-opts-append=translate-quit_when_idle=yes \
+    --msg-level=all=warn,translate=info "$OUT/speech.wav" > "$OUT/trans-speech.play" 2>&1
+  code=$?
+  grep -E '^\[translate\]' "$OUT/trans-speech.play" | head -12 | sed 's/^/    /'
+  if [ $code -ne 0 ]; then
+    echo "FAIL 음성 인식: 종료 코드 $code"; tail -20 "$OUT/trans-speech.play" | sed 's/^/    /'; fail=1
+  elif ! grep -q '인식: ' "$OUT/trans-speech.play"; then
+    echo "FAIL 음성 인식: 인식된 문장이 없음"; fail=1
+  elif ! grep -iq 'weather' "$OUT/trans-speech.play"; then
+    echo "FAIL 음성 인식: 내용이 맞지 않음 ('weather'가 없음)"; fail=1
+  else
+    echo "OK   음성 인식"
+    judge_translation "$OUT/trans-speech.play" "음성 번역"
+  fi
+else
+  echo "SKIP 음성 인식 (음성 합성을 쓸 수 없음)"; cat "$OUT/tts.out" 2>/dev/null | head -5
+fi
+
 exit $fail
