@@ -253,7 +253,7 @@ async function get(url, dest) {
 
 function exec(cwd, exe, ...args) {
   cwd = path.resolve(cwd);
-  const short = (a) => (path.isAbsolute(a) && path.resolve(a).startsWith(cwd + path.sep) ? path.relative(cwd, a) : a);
+  const short = (a) => (/[\\/]/.test(a) && path.resolve(a).startsWith(cwd + path.sep) ? path.relative(cwd, a) : a);
   const r = require('child_process').spawnSync(path.resolve(exe), args.map(short), { cwd, stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true });
   if (r.error) console.error(String(r.error));
   process.exit(r.status === null ? 1 : r.status);
