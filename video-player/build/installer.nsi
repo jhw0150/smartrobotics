@@ -144,6 +144,7 @@ Section "Uninstall"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir /r "$INSTDIR\portable_config"
   RMDir /r "$INSTDIR\whisper"
+  RMDir /r "$INSTDIR\translator"
   RMDir "$INSTDIR"
 
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'

@@ -56,5 +56,23 @@ cp "$cli" dist/app/whisper/
 cp "$(dirname "$cli")"/*.dll dist/app/whisper/
 ls -la dist/app/whisper
 
-printf '%s\nwhisper.cpp %s\n' "$mpv_asset" "$w_tag" > dist/app/portable_config/engine-version.txt
+# 오프라인 번역: Node.js 실행기 + Firefox의 번역 엔진(Bergamot) + 영어→한국어 모델
+NODE_BASE=https://nodejs.org/dist/latest-v22.x
+BERGAMOT=0.4.9
+mkdir -p dist/app/translator dist/bergamot
+curl -fsS --retry 5 --retry-all-errors "$NODE_BASE/SHASUMS256.txt" -o dist/dl/SHASUMS256.txt
+curl -fsS --retry 5 --retry-all-errors "$NODE_BASE/win-x64/node.exe" -o dist/app/translator/node.exe
+want=$(awk '$2 == "win-x64/node.exe" { print $1 }' dist/dl/SHASUMS256.txt)
+got=$(sha256sum dist/app/translator/node.exe | cut -d' ' -f1)
+if [ -z "$want" ] || [ "$want" != "$got" ]; then echo "node.exe 확인값이 다릅니다" >&2; exit 1; fi
+curl -fsS --retry 5 --retry-all-errors "https://registry.npmjs.org/@browsermt/bergamot-translator/-/bergamot-translator-$BERGAMOT.tgz" -o dist/dl/bergamot.tgz
+tar -xzf dist/dl/bergamot.tgz -C dist/bergamot
+cp dist/bergamot/package/worker/bergamot-translator-worker.{js,wasm} dist/app/translator/
+cp translator/server.cjs dist/app/translator/
+node translator/make-manifest.cjs dist/app/translator/models.json
+node dist/app/translator/server.cjs --fetch en-ko
+test -s dist/app/translator/models/en-ko/model
+ls -la dist/app/translator dist/app/translator/models/en-ko
+
+printf '%s\nwhisper.cpp %s\nbergamot-translator '"$BERGAMOT"'\n' "$mpv_asset" "$w_tag" > dist/app/portable_config/engine-version.txt
 ls -la dist/app dist/app/portable_config

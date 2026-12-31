@@ -21,6 +21,8 @@ local o = {
     threads = 0,             -- 음성 인식에 쓸 CPU 스레드 (0 = 코어의 절반)
     -- 실행 파일 위치 (설치 폴더 기준)
     curl = 'curl',
+    node = '~~home/../translator/node.exe',
+    translator = '~~home/../translator/server.cjs',
     whisper = '~~home/../whisper/whisper-cli.exe',
     player = '~~home/../SmartVideoPlayer.exe',
     models_dir = '~~home/models',
@@ -32,7 +34,6 @@ options.read_options(o, 'translate')
 local is_windows = package.config:sub(1, 1) == '\\'
 local function expand(p) return mp.command_native({ 'expand-path', p }) end
 
-local GOOGLE = 'https://translate.googleapis.com/translate_a/single?client=gtx&dt=t&sl=%s&tl=%s'
 local IMAGE_SUBS = { hdmv_pgs_subtitle = true, dvd_subtitle = true, dvb_subtitle = true, xsub = true }
 -- 말소리가 없는 구간에서 whisper가 지어내는 흔한 문구
 local NOISE = { '^%[.*%]$', '^%(.*%)$', '^%*.*%*$', '^♪', 'BLANK_AUDIO' }
@@ -89,46 +90,83 @@ local function run(args, stdin, cb)
     end)
 end
 
--- ---------- 번역 (Google 무료 웹 번역) ----------
+-- ---------- 번역 (이 PC 안에서 도는 번역 서버, translator/server.cjs) ----------
 local function trim(s) return (s:gsub('^%s+', ''):gsub('%s+$', '')) end
 
-local function google(text, cb)
-    local url = GOOGLE:format(o.source_lang, o.target_lang)
-    -- 글자는 표준 입력으로 넘긴다. 명령줄로 넘기면 Windows에서 한글·일본어 등이 깨질 수 있다.
-    run({ o.curl, '-s', '-S', '--max-time', '15', '-G', '--data-urlencode', 'q@-', url }, text, function(res)
-        if res.status ~= 0 then
-            return cb(nil, '번역 서버에 연결하지 못했습니다', trim(res.stderr or ''))
-        end
-        local data = utils.parse_json(res.stdout or '')
-        if type(data) ~= 'table' or type(data[1]) ~= 'table' then
-            return cb(nil, '번역 서버가 요청을 거절했습니다', trim((res.stdout or ''):sub(1, 120)))
-        end
-        local parts = {}
-        for _, seg in ipairs(data[1]) do
-            if type(seg) == 'table' and type(seg[1]) == 'string' then parts[#parts + 1] = seg[1] end
-        end
-        cb(table.concat(parts), type(data[3]) == 'string' and data[3] or nil)
-    end)
+local server = nil -- { port, token, handle, dead }
+
+local function stop_server()
+    if not server then return end
+    server.stopped = true
+    mp.abort_async_command(server.handle)
+    server = nil
 end
 
--- 여러 줄을 한 번에 번역한다. 줄 수가 어긋나면 한 줄씩 다시 번역한다.
-local function translate_lines(lines, cb)
-    local function one_by_one(i, out)
-        if i > #lines then return cb(out) end
-        google(lines[i], function(t, lang_or_err, detail)
-            if not t then return cb(nil, lang_or_err, detail) end
-            out[i] = trim(t)
-            one_by_one(i + 1, out)
+local function start_server()
+    math.randomseed(math.floor(os.time() + mp.get_time() * 1000 + utils.getpid()) % 2147483647)
+    local token = {}
+    for i = 1, 24 do token[i] = string.char(97 + math.random(0, 25)) end
+    local s = { port = math.random(20000, 48000), token = table.concat(token), started = mp.get_time() }
+    s.handle = mp.command_native_async({
+        name = 'subprocess', playback_only = false, capture_stdout = true, capture_stderr = true,
+        args = { expand(o.node), expand(o.translator), '--port', tostring(s.port), '--token', s.token,
+            '--parent', tostring(utils.getpid()), '--models', utils.join_path(expand(o.models_dir), 'translate') },
+    }, function(_, res)
+        s.dead = true
+        res = res or {}
+        s.busy_port = res.status == 9
+        s.why = trim((res.stderr or '') .. ' ' .. (res.error_string or '')):sub(-300)
+        if not s.stopped then msg.warn(('번역 엔진 종료 (%s) %s'):format(tostring(res.status), s.why)) end
+    end)
+    server = s
+    return s
+end
+
+-- 여러 줄을 번역해서 cb(줄 목록) 또는 cb(nil, 오류, 자세한 내용)을 부른다.
+local function translate_lines(lines, lang, cb)
+    local gen, tries = state.gen, 0
+    local body = utils.format_json({ lines = lines, lang = lang or '', target = o.target_lang,
+        file = mp.get_property('path', '') })
+    local request
+    local function again(delay) mp.add_timeout(delay, function() request() end) end
+    request = function()
+        if gen ~= state.gen or not active then return cb(nil, nil) end
+        local s = server
+        if s and s.dead then
+            server = nil
+            tries = tries + 1
+            if tries > 3 then return cb(nil, '번역 엔진을 실행하지 못했습니다', s.why) end
+            s = nil
+        end
+        s = s or start_server()
+        -- 글자는 표준 입력으로 넘긴다. 명령줄로 넘기면 Windows에서 한글·일본어 등이 깨질 수 있다.
+        run({ o.curl, '-s', '-S', '--noproxy', '*', '--max-time', '60', '-H', 'X-Token: ' .. s.token,
+            '-H', 'Content-Type: application/json', '--data-binary', '@-',
+            ('http://127.0.0.1:%d/'):format(s.port) }, body, function(res)
+            if res.status ~= 0 then
+                -- 막 실행한 엔진이 준비되는 동안에는 연결이 안 되는 것이 정상이다.
+                if s.dead or (not s.ready and mp.get_time() - s.started < 40) then return again(0.3) end
+                return cb(nil, '번역 엔진에 연결하지 못했습니다', trim(res.stderr or ''))
+            end
+            s.ready = true
+            local data = utils.parse_json(res.stdout or '')
+            if type(data) ~= 'table' then
+                return cb(nil, '번역 엔진의 응답을 읽지 못했습니다', trim((res.stdout or ''):sub(1, 120)))
+            end
+            if data.wait then
+                mp.osd_message('실시간 번역: ' .. data.wait, 2)
+                return again(1)
+            end
+            if data.error then return cb(nil, data.error, data.detail) end
+            cb(data.lines)
         end)
     end
-    google(table.concat(lines, '\n'), function(t, lang_or_err, detail)
-        if not t then return cb(nil, lang_or_err, detail) end
-        if lang_or_err == o.target_lang then return cb(lines) end -- 이미 번역할 언어
-        local out = {}
-        for line in (t:gsub('\n+$', '') .. '\n'):gmatch('(.-)\n') do out[#out + 1] = trim(line) end
-        if #out == #lines then return cb(out) end
-        one_by_one(1, {})
-    end)
+    request()
+end
+
+local function source_hint(track_lang)
+    if o.source_lang ~= 'auto' then return o.source_lang end
+    return track_lang
 end
 
 -- ---------- 자막 번역 ----------
@@ -149,10 +187,10 @@ local function on_sub_text(_, text)
     if pending[key] then return end
     pending[key] = true
     local gen = state.gen
-    translate_lines({ key }, function(out, err, detail)
+    translate_lines({ key }, source_hint(mp.get_property('current-tracks/sub/lang')), function(out, err, detail)
         pending[key] = nil
         if gen ~= state.gen then return end
-        if not out then return report_error(err, detail) end
+        if not out then return err and report_error(err, detail) end
         cache[key] = out[1]
         msg.info(('번역: %s => %s'):format(key, out[1]))
         if cur_sub == text and state.mode == 'subs' then render(out[1], text) end
@@ -273,7 +311,7 @@ local function process_chunk(i)
                 report_error('소리를 꺼내지 못했습니다', trim(ex.stderr or ''))
                 return finish()
             end
-            run({ expand(o.whisper), '-m', model, '-f', wav, '-l', o.source_lang, '-t', tostring(cpu_threads()), '-np' },
+            run({ expand(o.whisper), '-m', model, '-f', wav, '-l', o.source_lang, '-t', tostring(cpu_threads()) },
                 nil, function(wr)
                 remove_file(wav)
                 if gen ~= state.gen then return end
@@ -281,6 +319,7 @@ local function process_chunk(i)
                     report_error('음성 인식에 실패했습니다', trim(wr.stderr or ''):sub(-300))
                     return finish()
                 end
+                local spoken = (wr.stderr or ''):match('auto%-detected language: (%a+)')
                 local segs = {}
                 for line in (wr.stdout or ''):gmatch('[^\r\n]+') do
                     local h1, m1, s1, h2, m2, s2, text = line:match(
@@ -297,9 +336,9 @@ local function process_chunk(i)
                 if #segs == 0 then return finish() end
                 local lines = {}
                 for k, s in ipairs(segs) do lines[k] = s.orig end
-                translate_lines(lines, function(out, terr, tdetail)
+                translate_lines(lines, source_hint(spoken), function(out, terr, tdetail)
                     if gen ~= state.gen then return end
-                    if not out then report_error(terr, tdetail) end
+                    if not out and terr then report_error(terr, tdetail) end
                     for k, s in ipairs(segs) do
                         s.text = out and out[k] or nil
                         if s.text then msg.info(('번역: %s => %s'):format(s.orig, s.text)) end
@@ -401,6 +440,7 @@ local function set_active(on, quiet)
     active = on
     sp.failed = false -- 다시 켜면 실패했던 내려받기도 다시 시도한다
     apply_mode()
+    if not on then stop_server() end -- 끄면 번역 엔진의 메모리를 돌려준다
     send_button()
     if quiet then return end
     if not on then

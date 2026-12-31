@@ -9,9 +9,10 @@ MPV=dist/mpv/mpv.com          # 콘솔 출력이 되는 실행 파일 (엔진은
 # 멈춘 경우에도 시험이 끝나도록 실행마다 제한 시간을 둔다 (종료 코드 124 = 시간 초과).
 run() { timeout -k 5 "$1" "$MPV" "${@:2}" < /dev/null; }
 # 시험 중 생기는 파일(음성 인식 모델, 이어보기 기록 등)이 설치 파일에 섞이지 않도록 복사본으로 시험한다.
-rm -rf dist/test-app
-cp -r dist/app dist/test-app
-CONF=dist/test-app/portable_config
+# 사용자 이름이 한글인 PC와 같은 조건이 되도록 폴더 이름에 한글과 빈칸을 넣는다.
+rm -rf "dist/한글 시험"
+cp -r dist/app "dist/한글 시험"
+CONF="dist/한글 시험/portable_config"
 OUT=dist/smoke
 mkdir -p "$OUT"
 fail=0
@@ -83,11 +84,8 @@ judge_translation() {
   local log=$1 what=$2
   if grep -Eq 'stack traceback|Lua error|\[translate\].*attempt to' "$log"; then
     echo "FAIL $what: 스크립트 오류"; sed 's/^/    /' "$log" | head -20; fail=1
-  elif grep -q '번역: ' "$log"; then
+  elif grep '번역: ' "$log" | sed 's/.*=> //' | LC_ALL=C grep -q $'[\xea-\xed][\x80-\xbf][\x80-\xbf]'; then # 한글이 들어 있는지
     echo "OK   $what"; grep '번역: ' "$log" | head -3 | sed 's/^/    /'
-  elif grep -Eq '거절했습니다|연결하지 못했습니다' "$log"; then
-    echo "WARN $what: 번역 서버가 이 러너의 요청을 받지 않아 확인하지 못함"
-    grep -E '거절|연결하지' "$log" | head -2 | sed 's/^/    /'
   else
     echo "FAIL $what: 번역이 실행되지 않음"; sed 's/^/    /' "$log" | head -20; fail=1
   fi
@@ -97,9 +95,17 @@ echo "== 4. 자막 실시간 번역"
 "$MPV" --no-config "av://lavfi:testsrc=duration=6:size=320x240:rate=30[out0];sine=duration=6[out1]" \
   --o="$OUT/trans.mp4" --ovc=libx264 --oac=aac --msg-level=all=error > /dev/null 2>&1
 printf '1\n00:00:00,300 --> 00:00:02,500\nGood morning, how are you today?\n\n2\n00:00:03,000 --> 00:00:05,500\nThe weather is very nice.\n' > "$OUT/trans.srt"
-run 60 --config-dir="$CONF" "${HEADLESS[@]}" --script-opts-append=translate-autostart=yes \
-  --msg-level=all=warn,translate=info "$OUT/trans.mp4" > "$OUT/trans-subs.play" 2>&1
-judge_translation "$OUT/trans-subs.play" "자막 번역"
+printf '1\n00:00:00,300 --> 00:00:05,500\n今日はとてもいい天気ですね。\n' > "$OUT/japanese.srt"
+# 일본어 자료는 처음 쓸 때 내려받으므로 그동안 반복 재생한다.
+sub_translation() {
+  run 90 --config-dir="$CONF" "${HEADLESS[@]}" --script-opts-append=translate-autostart=yes --loop-file=4 \
+    --sub-auto=no --sub-file="$OUT/$1" --msg-level=all=warn,translate=info "$OUT/trans.mp4" > "$OUT/trans-$1.play" 2>&1
+}
+sub_translation trans.srt &
+sub_translation japanese.srt &
+wait
+judge_translation "$OUT/trans-trans.srt.play" "영어 자막 번역"
+judge_translation "$OUT/trans-japanese.srt.play" "일본어 자막 번역"
 
 echo "== 5. 음성 인식 + 번역"
 if command -v powershell > /dev/null; then
@@ -165,6 +171,13 @@ elif ! grep -q '복원 .*denoise-2.*sharpen-2.*deband=yes' "$OUT/enhance-second.
   echo "FAIL 영상 보정: 다음 실행에 유지되지 않음"; fail=1
 else
   echo "OK   영상 보정 적용, 저장, 복원 (한글 폴더)"
+fi
+
+if command -v tasklist > /dev/null; then
+  echo "== 7. 플레이어가 닫힌 뒤 번역 엔진도 끝나는지"
+  sleep 4
+  left=$(powershell -NoProfile -Command "@(Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Where-Object { \$_.CommandLine -like '*server.cjs*' }).Count" | tr -d '\r')
+  if [ "$left" = 0 ]; then echo "OK   남은 번역 엔진 없음"; else echo "FAIL 번역 엔진이 $left개 남아 있음"; fail=1; fi
 fi
 
 exit $fail
