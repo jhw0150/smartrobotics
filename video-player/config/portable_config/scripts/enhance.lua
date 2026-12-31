@@ -97,13 +97,6 @@ local function save_path()
     return is_windows and p:gsub('/', '\\') or p
 end
 
--- 구형 Windows에서는 Lua가 한글 폴더의 파일을 열지 못할 수 있어, 그때만 cmd를 거친다.
-local function run_cmd(stdin, ...)
-    local res = mp.command_native({ name = 'subprocess', args = { 'cmd', '/d', '/c', ... }, playback_only = false,
-        capture_stdout = true, capture_stderr = true, stdin_data = stdin })
-    return res and res.status == 0 and res.stdout or nil
-end
-
 local function save()
     local path, text = save_path(), (utils.format_json(cur)) .. '\n'
     local f, err = io.open(path, 'w')
@@ -111,9 +104,6 @@ local function save()
         f:write(text)
         f:close()
         return msg.verbose('보정 값을 저장했습니다')
-    end
-    if is_windows and run_cmd(text, 'findstr', '^^', '>', path) then
-        return msg.verbose('보정 값을 저장했습니다 (cmd)')
     end
     msg.warn('보정 값을 저장하지 못했습니다: ' .. tostring(err))
 end
@@ -124,7 +114,6 @@ local function load_saved()
     local f = io.open(path, 'r')
     local text = f and f:read('*a')
     if f then f:close() end
-    if not text and is_windows then text = run_cmd('', 'type', path) end
     local data = text and utils.parse_json(text)
     if type(data) ~= 'table' then return msg.warn('저장된 보정 값을 읽지 못했습니다') end
     local limit = { sharpen = 2, denoise = 2, deband = 1, upscale = 1, deinterlace = 1, smooth = 1 }

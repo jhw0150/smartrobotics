@@ -2,6 +2,8 @@
 // Firefox에 쓰이는 번역 엔진(Bergamot)과 공개 모델로 이 PC 안에서 번역한다. 문장은 밖으로 나가지 않는다.
 // translate.lua가 실행하고, 플레이어가 닫히면 함께 끝난다.
 //   node server.cjs --port N --token T --parent PID --models 폴더   서버 실행
+//   node server.cjs --get 주소 파일                                 파일 하나 내려받기 (음성 인식 모델)
+//   node server.cjs --exec 폴더 프로그램 인자...                     폴더 안에서 상대 경로로 프로그램 실행
 //   node server.cjs --fetch en-ko                                   번역 자료를 models/ 에 내려받기 (빌드용)
 'use strict';
 const fs = require('fs');
@@ -213,7 +215,9 @@ async function serve() {
     req.on('end', () => {
       let body;
       if (req.method !== 'POST' || req.headers['x-token'] !== token) { res.statusCode = 403; return res.end(); }
-      try { body = handle(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+      try { body = JSON.parse(decodeURIComponent(Buffer.concat(chunks).toString('utf8'))); }
+      catch (e) { res.statusCode = 400; return res.end(JSON.stringify({ error: '번역 요청을 읽지 못했습니다', detail: String(e) })); }
+      try { body = handle(body); }
       catch (e) {
         // 엔진은 한 번 멈추면 되살릴 수 없으므로 끝낸다. 플레이어가 새로 실행해서 다시 시도한다.
         console.error(String((e && e.stack) || e));
@@ -231,7 +235,35 @@ async function serve() {
   if (parent) setInterval(() => { try { process.kill(parent, 0); } catch (e) { if (e.code === 'ESRCH') process.exit(0); } }, 3000);
 }
 
-if (arg('fetch')) {
+async function get(url, dest) {
+  const part = `${dest}.part-${process.pid}`;
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  try {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const size = Number(res.headers.get('content-length')) || 0;
+    await require('stream/promises').pipeline(res.body, fs.createWriteStream(part));
+    if (size && !res.headers.get('content-encoding') && fs.statSync(part).size !== size) throw new Error('받다가 끊김');
+    fs.renameSync(part, dest);
+  } catch (e) {
+    fs.rmSync(part, { force: true });
+    throw e;
+  }
+}
+
+function exec(cwd, exe, ...args) {
+  cwd = path.resolve(cwd);
+  const short = (a) => (path.isAbsolute(a) && path.resolve(a).startsWith(cwd + path.sep) ? path.relative(cwd, a) : a);
+  const r = require('child_process').spawnSync(path.resolve(exe), args.map(short), { cwd, stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true });
+  if (r.error) console.error(String(r.error));
+  process.exit(r.status === null ? 1 : r.status);
+}
+
+if (process.argv[2] === '--get') {
+  get(process.argv[3], process.argv[4]).catch((e) => { console.error(String((e.cause && e.cause.code) || e)); process.exit(1); });
+} else if (process.argv[2] === '--exec') {
+  exec(...process.argv.slice(3));
+} else if (arg('fetch')) {
   const pair = arg('fetch');
   download(pair, BUNDLED).then(() => {
     const st = downloads.get(pair);

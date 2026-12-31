@@ -79,10 +79,11 @@ local function report_error(what, detail)
 end
 
 -- ---------- 외부 프로그램 실행 ----------
-local function run(args, stdin, cb)
+-- stdin_data는 Windows용 mpv에서 전달되지 않으므로 쓰지 않는다.
+local function run(args, cb)
     mp.command_native_async({
         name = 'subprocess', args = args, playback_only = false,
-        capture_stdout = true, capture_stderr = true, stdin_data = stdin,
+        capture_stdout = true, capture_stderr = true,
     }, function(ok, res)
         res = res or {}
         if not ok then res.status = res.status or -1 end
@@ -126,7 +127,9 @@ end
 local function translate_lines(lines, lang, cb)
     local gen, tries = state.gen, 0
     local body = utils.format_json({ lines = lines, lang = lang or '', target = o.target_lang,
-        file = mp.get_property('path', '') })
+        file = tostring(state.gen) })
+    -- 명령줄에서 한글·일본어 등이 깨지지 않도록 영문자와 숫자만 남기고 바꿔서 넘긴다.
+    body = body:gsub('[^%w]', function(c) return ('%%%02X'):format(c:byte()) end)
     local request
     local function again(delay) mp.add_timeout(delay, function() request() end) end
     request = function()
@@ -139,10 +142,9 @@ local function translate_lines(lines, lang, cb)
             s = nil
         end
         s = s or start_server()
-        -- 글자는 표준 입력으로 넘긴다. 명령줄로 넘기면 Windows에서 한글·일본어 등이 깨질 수 있다.
-        run({ o.curl, '-s', '-S', '--noproxy', '*', '--max-time', '60', '-H', 'X-Token: ' .. s.token,
-            '-H', 'Content-Type: application/json', '--data-binary', '@-',
-            ('http://127.0.0.1:%d/'):format(s.port) }, body, function(res)
+        run({ o.curl, '-s', '-S', '--noproxy', '127.0.0.1', '--max-time', '60', '-H', 'X-Token: ' .. s.token,
+            '--data-raw', body,
+            ('http://127.0.0.1:%d/'):format(s.port) }, function(res)
             if res.status ~= 0 then
                 -- 막 실행한 엔진이 준비되는 동안에는 연결이 안 되는 것이 정상이다.
                 if s.dead or (not s.ready and mp.get_time() - s.started < 40) then return again(0.3) end
@@ -206,14 +208,8 @@ local function cpu_threads()
     return math.max(1, math.min(8, math.floor(n / 2)))
 end
 
--- cmd의 move/del은 경로의 '/'를 옵션으로 읽으므로 '\\'로 바꿔 넘긴다.
+-- cmd의 del은 경로의 '/'를 옵션으로 읽으므로 '\\'로 바꿔 넘긴다.
 local function win_path(p) return (p:gsub('/', '\\')) end
-
-local function move_file(src, dst, cb)
-    local args = is_windows and { 'cmd', '/d', '/c', 'move', '/y', win_path(src), win_path(dst) }
-        or { 'mv', '-f', src, dst }
-    run(args, nil, function(res) cb(res.status == 0, trim((res.stderr or '') .. (res.stdout or ''))) end)
-end
 
 -- 창을 여러 개 띄워도 서로 덮어쓰지 않도록 임시 파일 이름에 프로세스 번호를 넣는다.
 local wav_used = {}
@@ -251,17 +247,13 @@ local function ensure_model(done)
     end
     mp.osd_message('음성 인식 모델을 내려받는 중입니다 (처음 한 번만, 약 150MB)...', 30)
     msg.info('모델 내려받기: ' .. o.model_url:format(o.model))
-    local part = model .. '.part'
-    run({ o.curl, '-L', '--fail', '-s', '-S', '--create-dirs', '-o', part, o.model_url:format(o.model) }, nil, function(res)
-        local info = utils.file_info(part)
+    run({ expand(o.node), expand(o.translator), '--get', o.model_url:format(o.model), model }, function(res)
+        local info = utils.file_info(model)
         if res.status ~= 0 or not info or info.size < 1000000 then
             return cb(nil, '음성 인식 모델을 내려받지 못했습니다', trim(res.stderr or ''))
         end
-        move_file(part, model, function(ok, why)
-            if not ok then return cb(nil, '음성 인식 모델을 저장하지 못했습니다', why) end
-            mp.osd_message('음성 인식 모델 준비 완료', 2)
-            cb(model)
-        end)
+        mp.osd_message('음성 인식 모델 준비 완료', 2)
+        cb(model)
     end)
 end
 
@@ -305,14 +297,15 @@ local function process_chunk(i)
         local wav = wav_path(gen)
         run({ expand(o.player), '--no-config', '--really-quiet', '--start=' .. start, '--length=' .. o.chunk,
             '--vid=no', '--sid=no', '--aid=' .. aid, '--o=' .. wav, '--of=wav', '--oac=pcm_s16le',
-            '--audio-channels=mono', '--audio-samplerate=16000', '--', path }, nil, function(ex)
+            '--audio-channels=mono', '--audio-samplerate=16000', '--', path }, function(ex)
             if gen ~= state.gen then return remove_file(wav) end
             if ex.status ~= 0 then
                 report_error('소리를 꺼내지 못했습니다', trim(ex.stderr or ''))
                 return finish()
             end
-            run({ expand(o.whisper), '-m', model, '-f', wav, '-l', o.source_lang, '-t', tostring(cpu_threads()) },
-                nil, function(wr)
+            -- whisper는 한글 경로를 열지 못할 수 있어, 설치 폴더 기준의 짧은 경로로 바꿔 실행한다.
+            run({ expand(o.node), expand(o.translator), '--exec', expand('~~home/..'), expand(o.whisper), '-m', model, '-f', wav, '-l', o.source_lang, '-t', tostring(cpu_threads()) },
+                function(wr)
                 remove_file(wav)
                 if gen ~= state.gen then return end
                 if wr.status ~= 0 then
